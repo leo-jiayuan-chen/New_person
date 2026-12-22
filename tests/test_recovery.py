@@ -336,3 +336,30 @@ def live_message(channel: FakeHistoryChannel, msg_id: int, text: str, at):
     message = fake_incoming(msg_id, text, at, channel_id=channel.id)
     message.channel = channel
     return message
+
+
+async def test_the_very_first_restart_recovers_what_he_said_meanwhile(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """装好之后的第一次重启：停机期间的话要补回来，哪怕他在补抓之前又说了一句。
+
+    补抓的起点原来在第一次补抓时才记下，取的是"库里最新那条"。第一次上线时库是空的，
+    什么都没记；等到第一次重启，他在启动那几秒里说的话先进了库，
+    起点就落在那一句上，停机期间的那几句永久跳过。
+    """
+    app, _channel, _llm, clock, memory = await build(tmp_path, persona, [])
+    dm = FakeHistoryChannel([])
+    wire_inbound(app, dm)
+    assert await app.catch_up() == 0  # 第一次上线，库是空的
+
+    first = live_message(dm, 100, "在吗", EVENING)
+    await app.on_user_message(first)
+    down = fake_incoming(101, "停机期间说的", EVENING + timedelta(minutes=10), channel_id=dm.id)
+    clock.set(EVENING + timedelta(minutes=12))
+    early = live_message(dm, 102, "人呢", clock.now())
+    dm.messages = [first, down, early]
+    await app.on_user_message(early)  # 重启之后、补抓之前先到的
+
+    assert await app.catch_up() == 1
+    unread = [m.content for m in await memory.unread_messages(CONVERSATION_ID)]
+    assert "停机期间说的" in unread

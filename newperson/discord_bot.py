@@ -443,6 +443,23 @@ class App:
             known.add(channel_id)
             await self.memory.kv_set(CATCHUP_SEEN, ",".join(str(i) for i in sorted(known)))
 
+    async def _pin_first_seen(self, channel_id: int | None, message_id: int) -> None:
+        """这个频道第一次有实时消息进来：**入库之前**就把补抓的起点钉住。
+
+        原来要等第一次补抓才钉，取的是"库里最新那条"。第一次上线时库是空的，
+        补抓直接返回，什么都没钉；等到第一次重启，启动那几秒里他又说了一句、
+        先进了库，起点就落在那一句上，停机期间的话永久跳过。
+        """
+        if not isinstance(channel_id, int):
+            return
+        key = f"{CATCHUP_CURSOR}{channel_id}"
+        if await self.memory.kv_get(key):
+            return
+        newest = await self.memory.newest_discord_message_id(CONVERSATION_ID)
+        # 库是空的就从这一句前面起：再早的是她上线之前的事，不该翻出来
+        start = message_id - 1 if newest is None else min(newest, message_id - 1)
+        await self.memory.kv_set(key, str(start))
+
     async def _pin_baselines(self, newest: int) -> None:
         """**开始翻之前**就把每个已知入口的游标基线钉住。
 
@@ -835,6 +852,7 @@ class App:
             return
 
         now = self.clock.now()
+        await self._pin_first_seen(getattr(message.channel, "id", None), message.id)
         attachments = await self._fresh_images(message)
         stored_id = await self.memory.add_user_message(
             IncomingMessage(
