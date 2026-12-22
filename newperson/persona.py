@@ -533,6 +533,10 @@ class ProactiveConfig(BaseModel):
     她就此从他生活里消失了。真人会识趣地退开几天，过一两个星期还是会再试一次。
     """
     max_unanswered_per_day: int = 1
+    unanswered_note: str = "别追着说，这次要么不发，要么很轻。"
+    """上次开口他没回，这次开口前跟她说的话。"""
+    decide_note: str = "**觉得没什么可说的就把 send 设成 false**，这很正常，不用硬找话题。"
+    """要不要开口由她决定，这句定的是她有多容易算了。"""
     quiet_days_before_callback: float = 3.0
     """多久没说话之后允许提一句旧事。"""
     kinds: list[ProactiveKind] = Field(default_factory=list)

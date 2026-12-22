@@ -412,13 +412,13 @@ def build_proactive_user(
     if unanswered_initiations:
         context.append(
             f"你上一次主动开口他没回。已经 {unanswered_initiations} 次了。"
-            "别追着说，这次要么不发，要么很轻。"
+            + persona.proactive.unanswered_note.strip()
         )
     blocks.append(_section("你为什么想说话", "\n".join(context)))
 
     blocks.append(_section("你手边有的照片", format_photos(photos)))
     blocks.append(
-        "决定要不要说。**觉得没什么可说的就把 send 设成 false**，这很正常，不用硬找话题。\n"
+        f"决定要不要说。{persona.proactive.decide_note}\n"
         "要说的话，直接说事。不要问候，不要问在不在，不要问他今天怎么样。"
     )
     return "\n".join(b for b in blocks if b).strip()

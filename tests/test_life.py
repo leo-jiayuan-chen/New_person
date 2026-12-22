@@ -76,15 +76,15 @@ async def harness(tmp_path: Path, persona: Persona):
 
 
 async def test_she_is_not_clingy(harness: Harness) -> None:
-    """平均下来两三天主动一次。每天都找你说话就不是她了。"""
+    """平均下来差不多一天一次。再多就是缠人了。"""
     counts, _kinds, _ = await harness.sweep(120, TERM_START)
     per_day = sum(counts) / len(counts)
-    assert 0.2 <= per_day <= 0.6, f"平均每天主动 {per_day:.2f} 次"
+    assert 0.6 <= per_day <= 1.1, f"平均每天主动 {per_day:.2f} 次"
 
 
-async def test_most_days_she_says_nothing_first(harness: Harness) -> None:
+async def test_some_days_she_says_nothing_first(harness: Harness) -> None:
     counts, _kinds, _ = await harness.sweep(120, TERM_START)
-    assert counts.count(0) / len(counts) > 0.5
+    assert counts.count(0) / len(counts) > 0.2
 
 
 async def test_she_rarely_double_texts(harness: Harness) -> None:
@@ -92,6 +92,14 @@ async def test_she_rarely_double_texts(harness: Harness) -> None:
     counts, _kinds, _ = await harness.sweep(120, TERM_START)
     spoke = [c for c in counts if c]
     assert sum(1 for c in spoke if c >= 2) / max(len(spoke), 1) < 0.5
+
+
+async def test_she_keeps_finding_topics_when_ignored(harness: Harness) -> None:
+    """被晾两次以后她隔几天还会来，也还是会找话题。"""
+    cfg = harness.life.persona.proactive
+    assert cfg.day_probability * cfg.unanswered_decay**2 > 0.3
+    _counts, kinds, _ = await harness.sweep(200, TERM_START)
+    assert kinds["start_topic"] > 0
 
 
 async def test_weights_decide_how_she_opens(harness: Harness) -> None:
@@ -105,23 +113,24 @@ async def test_being_ignored_makes_her_back_off(harness: Harness) -> None:
     baseline, _k, _ = await harness.sweep(120, TERM_START)
     await harness.memory.update_conversation("owner", unanswered_initiations=2)
     after, _k2, _ = await harness.sweep(120, TERM_START)
-    assert sum(after) < sum(baseline) * 0.4
+    assert sum(after) < sum(baseline) * 0.85
 
 
 async def test_being_ignored_fades_with_time_instead_of_forever(harness: Harness) -> None:
     """被晾两次之后每天只剩 5%，原来只有他回了才清零——她就此从他生活里消失了。
 
-    真人会识趣地退开，过一两个星期还是会再轻轻试一次。每过一周她没再开口，就原谅一次。
+    真人会识趣地退开，过几天还是会再试一次。每过 unanswered_recover_days 天她没再开口，就原谅一次。
     """
     life = harness.life
     last = TERM_START.date()
+    recover = int(harness.life.persona.proactive.unanswered_recover_days)
     await harness.memory.update_conversation(
         "owner", unanswered_initiations=2, last_initiation_date=last
     )
     conv = await harness.memory.get_conversation("owner")
-    assert life.ignored_count(conv, last + timedelta(days=3)) == 2
-    assert life.ignored_count(conv, last + timedelta(days=7)) == 1
-    assert life.ignored_count(conv, last + timedelta(days=14)) == 0
+    assert life.ignored_count(conv, last + timedelta(days=recover - 1)) == 2
+    assert life.ignored_count(conv, last + timedelta(days=recover)) == 1
+    assert life.ignored_count(conv, last + timedelta(days=recover * 2)) == 0
 
     # 隔了三周又开口一次：从原谅过的次数往上加，不是一下子算成"被晾了三次"
     await life.mark_proactive_sent("own_life", last + timedelta(days=21), "owner")

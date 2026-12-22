@@ -463,14 +463,23 @@ modes:
 proactive:
   # 先决定今天会不会开口，再决定说什么。少了第一步，每种主动各自掷骰子，
   # 合起来就变成几乎每天都要找你说话。
-  day_probability: 0.4
-  second_message_probability: 0.3
+  #
+  # 12-22 调得主动一点，话头多由她来找：
+  # 0.4 / 0.3 / 0.35 / 7 天 调成下面这样。被晾几次之后隔两三天还会来一句，
+  # 一天还是最多一句没被回应的，不会连着发。想调回去就改回那四个数
+  day_probability: 0.7
+  second_message_probability: 0.35
   max_per_day: 2
-  unanswered_decay: 0.35
-  # 被晾着之后，每过 7 天她没再开口就原谅一次：先退开，过一两个星期再轻轻试一次，
-  # 不会就此消失。他一回，立刻清零
-  unanswered_recover_days: 7
+  unanswered_decay: 0.8
+  # 被晾着之后，每过 2 天她没再开口就原谅一次。他一回，立刻清零
+  unanswered_recover_days: 2
   max_unanswered_per_day: 1
+  unanswered_note: |
+    他没回多半是在忙，跟你没关系，你照样可以找他，换件事说就行。
+    别提他没回，别问在不在，别委屈，也别说"不打扰你了"。
+  decide_note: |
+    这阵子你更愿意先开口，有一点想说的就说。
+    真的一点都没有，才把 send 设成 false。
 
   # quiet_days_before_callback: 3
   #   本想规定"安静几天之后才回头提旧事"，但代码里没人读。
@@ -569,6 +578,17 @@ proactive:
       note: |
         说一句你自己今天的事。下雪、课很难、图书馆没位置、地铁又停了。
         一句话，不展开，也不问他什么。
+
+    # 他不想起头的时候，话头她来找。跟 own_life 的区别是这句留了个好接的口子
+    - name: start_topic
+      weight: 40
+      min_days_since_last: 1
+      note: |
+        找件事跟他聊。从你今天看到的、听到的、碰上的里挑一件他多半想接话的：
+        车、摩托、游戏、好笑的视频、难吃的东西、你纠结要不要买的什么。
+        先把事说了，再顺口丢一个他一两个字就能答的问题，最好是二选一。
+        偶尔可以就说一句是看到什么想起他了，说完就完，不抒情。
+        别问他的近况，别问他在干嘛，别查岗。
 
     - name: callback
       weight: 30
