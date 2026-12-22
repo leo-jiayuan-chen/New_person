@@ -391,3 +391,17 @@ async def test_retry_does_not_fire_stale_messages_right_after_the_command(parts)
     back = await memory.get_job(reply)
     assert back.status == "pending" and back.attempts == 0
     assert back.run_at - clock.now() >= timedelta(minutes=1)
+
+
+async def test_a_job_added_while_looking_for_the_next_one_wakes_the_loop(parts) -> None:
+    """正在查"下一个任务几点"的时候又排进来一个：马上醒，不睡到兜底的那一分钟。"""
+    memory, _clock, sched = parts
+    real_next = memory.next_job_run_at
+
+    async def next_then_someone_schedules():
+        found = await real_next()
+        await sched.schedule("reply", NOW, conversation_id="owner")
+        return found
+
+    memory.next_job_run_at = next_then_someone_schedules
+    await asyncio.wait_for(sched._wait_for_next(), timeout=2)

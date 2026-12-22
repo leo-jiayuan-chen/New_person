@@ -336,6 +336,9 @@ class Scheduler:
                 await self.clock.sleep(60)
 
     async def _wait_for_next(self) -> None:
+        # **先清记号，再查下一个。** 反过来的话，查库那一下里新排的任务（或者 stop）
+        # 刚举的手被抹掉，一直睡到兜底的那一分钟才醒
+        self._wake.clear()
         next_at = await self.memory.next_job_run_at()
         now = self.clock.now()
         if next_at is None:
@@ -343,7 +346,6 @@ class Scheduler:
         else:
             timeout = max(0.5, min((next_at - now).total_seconds(), IDLE_POLL_SECONDS))
 
-        self._wake.clear()
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self._wake.wait(), timeout=timeout)
 
