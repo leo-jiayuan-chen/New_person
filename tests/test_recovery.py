@@ -398,3 +398,22 @@ async def test_a_long_command_answer_is_split_instead_of_rejected(
     assert "第 0 件" in sent[0] and "第 59 件" in sent[-1]
     # 每一段都是程序说的，补抓时一段都不能当成她说的话
     assert await app._command_reply_ids() >= {7000 + i for i in range(1, len(sent) + 1)}
+
+
+async def test_messages_arriving_together_share_one_reply(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """断线恢复时几条消息在同一刻推过来：排一个回复，不是一条一个。
+
+    每条各自先查"有没有排着的"再新建，中间隔着好几次读库。几条同时进来时
+    谁都还没建，于是各建一个：第一个把话全回了，剩下的空挂着，
+    他下一句会并进其中一个，回得比她的作息快得多。
+    """
+    app, _channel, _llm, _clock, memory = await build(tmp_path, persona, [])
+    dm = FakeHistoryChannel([])
+    wire_inbound(app, dm)
+    await asyncio.gather(
+        *(app.on_user_message(live_message(dm, 300 + i, f"第{i}句", EVENING)) for i in range(3))
+    )
+    assert len(await memory.unread_messages(CONVERSATION_ID)) == 3
+    assert len(await memory.pending_jobs("reply", CONVERSATION_ID)) == 1

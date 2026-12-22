@@ -201,6 +201,8 @@ class App:
         self._started = False
         self._start_lock = asyncio.Lock()
         """启动一次只跑一个。里面有模型调用，要好几秒，这期间网关可能又重连一次。"""
+        self._schedule_lock = asyncio.Lock()
+        """给他的话排回复，一次一条。见 _schedule_reply。"""
         self._catching_up = False
         """补抓正在跑。重连风暴时两个 on_ready 会重叠。"""
         self._missing_channel = False
@@ -891,6 +893,15 @@ class App:
             log.warning("[life] 睡前那一句没排上", exc_info=True)
 
     async def _schedule_reply(self, now: datetime, channel_id: int | None = None) -> None:
+        """给挂着的未读排一个回复；已经排着的就并进去。
+
+        **要排队进来。** "有没有排着的"和"新建一个"之间隔着好几次读库，断线恢复时
+        几条消息同一刻推过来，谁都看不见别人，就会各建一个。
+        """
+        async with self._schedule_lock:
+            await self._schedule_reply_locked(now, channel_id)
+
+    async def _schedule_reply_locked(self, now: datetime, channel_id: int | None) -> None:
         if channel_id is None:
             # **不知道回哪儿的时候，回他最后说话的地方，不是默认频道。**
             # `resolve_channel(None)` 返回的是主动消息的去处——配了
