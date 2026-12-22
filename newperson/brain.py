@@ -487,6 +487,12 @@ class Brain:
         except anthropic.APIConnectionError as exc:
             log.warning("[brain] %s 连不上：%s", purpose, exc)
             await self._note_error(f"连不上接口：{str(exc)[:80]}")
+            if isinstance(exc, anthropic.APITimeoutError) and self.memory is not None:
+                # **等超时的也算次数。** 请求已经送到了，那边多半照样算完、照样计费，
+                # 只是没等到回音。不记的话，接口一直慢的那天日限额一次都看不见。
+                # SDK 自己重试的那几遍也是真发出去的，一起算上
+                for _ in range(1 + getattr(self.client, "max_retries", 0)):
+                    await self.memory.record_usage(today)
             return None
         except Exception as exc:  # noqa: BLE001 - 兜底，人物不能因为一次调用崩掉
             log.exception("[brain] %s 出了意外：%s", purpose, exc)

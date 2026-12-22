@@ -596,6 +596,34 @@ async def test_the_daily_cap_stops_further_calls(
     assert len(client.messages.calls) == 2
 
 
+async def test_calls_that_time_out_count_towards_the_daily_cap(
+    persona: Persona, tmp_path: Path, memory: Memory
+) -> None:
+    """等超时的那几次也算进上限：请求已经送到了，那边多半照样算完、照样计费。
+
+    原来只记"有回音"的。接口一直慢的那天，每条回复重试十几次、SDK 自己每次又发三遍，
+    一次都不算数，上限形同虚设。
+    """
+    timeout = anthropic.APITimeoutError(request=httpx.Request("POST", "http://x"))
+    client = fake_client(*[timeout] * 5)
+    client.max_retries = 2  # SDK 自己重试的那两遍也是真发出去的
+    brain = Brain(client, settings(tmp_path, max_calls_per_day=6), persona, memory)
+    for _ in range(4):
+        assert await brain.generate_reply(reply_request(), TODAY) is None
+    assert (await memory.usage_for(TODAY))["calls"] == 6
+    assert len(client.messages.calls) == 2, "到上限了还在发"
+
+
+async def test_calls_that_never_connected_do_not_count(
+    persona: Persona, tmp_path: Path, memory: Memory
+) -> None:
+    """没连上的不算：断网一整天，恢复之后当天的额度应该还在。"""
+    offline = anthropic.APIConnectionError(request=httpx.Request("POST", "http://x"))
+    brain = Brain(fake_client(offline), settings(tmp_path), persona, memory)
+    await brain.generate_reply(reply_request(), TODAY)
+    assert (await memory.usage_for(TODAY))["calls"] == 0
+
+
 # -- 风格把关 ----------------------------------------------------------------
 
 
