@@ -340,6 +340,40 @@ async def test_a_hand_saved_plan_still_gets_her_proactive_moments(harness: Harne
     assert scheduled > 0, "手动存过日程的日子一次都没排主动"
 
 
+async def test_a_failure_after_saving_the_plan_does_not_silence_her_for_the_day(
+    harness: Harness,
+) -> None:
+    """日程存好了、主动时刻还没排上就断了：下次补排，不是这一天都不开口。
+
+    原来重试时看见"今天已经有日程"就直接返回，没人知道主动时刻还没排。
+    """
+    import sqlite3
+
+    life, memory, clock = harness.life, harness.memory, harness.clock
+
+    class Planner:
+        async def generate_day_plan(self, _req, _day):
+            return PLAN
+
+    life.brain = Planner()
+    real = life.schedule_proactive_candidates
+
+    async def busy(_plan, _conversation_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    scheduled = 0
+    for offset in range(20):
+        day = (TERM_START + timedelta(days=offset)).date()
+        clock.set(life.rhythm.for_day(day).wake + timedelta(minutes=5))
+        life.schedule_proactive_candidates = busy
+        with pytest.raises(sqlite3.OperationalError):
+            await life.ensure_today_plan("owner")
+        life.schedule_proactive_candidates = real
+        assert await life.ensure_today_plan("owner") is not None
+        scheduled += len(await memory.pending_jobs("proactive"))
+    assert scheduled > 0, "断过一次的日子一次都没排主动"
+
+
 @pytest.mark.parametrize("name", ["persona.yaml", "persona.example.yaml"])
 def test_persona_files_have_no_duplicate_keys(name: str) -> None:
     """同一层里写了两个同名的键，yaml 静默保留后一个，前一段整段作废。

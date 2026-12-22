@@ -38,7 +38,7 @@ _WHEN_THERE = re.compile(r"\s*(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})\s*")
 """模型写的"他那边的时间"：MM-DD HH:MM。别的写法一律不认，退回按周期问。"""
 
 PROACTIVE_PENDING = "proactive_pending:"
-"""这一天的日程是外面存进来的（`plan --save`），主动时刻还没排。"""
+"""这一天的日程存好了、主动时刻还没排：`plan --save` 存进来的，或者排到一半断了。"""
 
 OPENER_KEY = "opener"
 """排过开场没有。同时用作任务的去重键，所以它天然只会排上一次。"""
@@ -140,9 +140,9 @@ class LifeEngine:
         existing = await self.memory.get_day_plan(day)
         if existing is not None:
             if await self.memory.kv_get(f"{PROACTIVE_PENDING}{day}"):
-                await self.memory.kv_delete(f"{PROACTIVE_PENDING}{day}")
                 count = await self.schedule_proactive_candidates(existing, conversation_id)
-                log.info("[life] %s 的日程是手动存的，补排了 %d 个主动时刻", day, count)
+                await self.memory.kv_delete(f"{PROACTIVE_PENDING}{day}")
+                log.info("[life] %s 的日程早就存好了，补排了 %d 个主动时刻", day, count)
             return existing
         if not await self.memory.claim_day_plan(day, now):
             return None  # 别人正在生成
@@ -173,8 +173,12 @@ class LifeEngine:
             log.warning("[life] %s 的日程没生成出来，稍后再试", day)
             return None
 
+        # 先记一笔"主动时刻还没排"再存日程，排完才划掉。存好之后、排上之前断了的话，
+        # 重试时看见今天已经有日程就直接返回，她这一天都不会主动开口
+        await self.memory.kv_set(f"{PROACTIVE_PENDING}{day}", "1")
         await self.memory.save_day_plan(day, plan)
         count = await self.schedule_proactive_candidates(plan, conversation_id)
+        await self.memory.kv_delete(f"{PROACTIVE_PENDING}{day}")
         log.info("[life] %s 的日程好了，排了 %d 个主动时刻", day, count)
         return plan
 
