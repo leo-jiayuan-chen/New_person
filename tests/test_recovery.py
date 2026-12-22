@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sqlite3
 from datetime import timedelta
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from newperson.discord_bot import CONVERSATION_ID
+from newperson.discord_bot import CONVERSATION_ID, NewPersonClient
 from newperson.memory import Memory
 from newperson.models import MemoryUpdate, ProactivePlan, ReplyPart, ReplyPlan
 from newperson.persona import Persona
@@ -298,3 +299,40 @@ async def test_a_failed_write_does_not_cost_her_what_she_just_learned(
     await app.scheduler.run_due_once()
     await drain(app, clock)
     assert ("owner", "他下个月搬家") in await memory.all_facts()
+
+
+async def test_two_ready_events_at_once_start_her_only_once(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """启动还没做完网关又重连了一次：第二个 on_ready 等第一个，不另起一套。
+
+    启动里有一次模型调用，要好几秒。那时 ``_started`` 还是假的，第二个 on_ready
+    照样往下走：把第一个正在用的数据库连接关掉，再多起一条调度循环。
+    """
+    app, _channel, _llm, _clock, memory = await build(tmp_path, persona, [])
+    opened = {"n": 0}
+    real_open = memory.open
+
+    async def slow_open() -> None:
+        opened["n"] += 1
+        await real_open()
+        await asyncio.sleep(0.05)
+
+    memory.open = slow_open
+    client = NewPersonClient(app)
+    await asyncio.gather(client.on_ready(), client.on_ready())
+    try:
+        assert opened["n"] == 1, "第二个 on_ready 又开了一次库"
+        names = [t.get_name() for t in app._tasks]
+        assert names.count("scheduler") == 1
+        assert names.count("presence") == 1
+    finally:
+        for task in list(app._tasks):
+            task.cancel()
+
+
+def live_message(channel: FakeHistoryChannel, msg_id: int, text: str, at):
+    """网关实时推来的一条。"""
+    message = fake_incoming(msg_id, text, at, channel_id=channel.id)
+    message.channel = channel
+    return message

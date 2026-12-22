@@ -199,6 +199,8 @@ class App:
         self._default_channel: Any = None
         self._channels: dict[int, Any] = {}
         self._started = False
+        self._start_lock = asyncio.Lock()
+        """启动一次只跑一个。里面有模型调用，要好几秒，这期间网关可能又重连一次。"""
         self._catching_up = False
         """补抓正在跑。重连风暴时两个 on_ready 会重叠。"""
         self._missing_channel = False
@@ -232,8 +234,15 @@ class App:
         长跑的机器人一天可能好几次。不挡住的话每次都会再开一条 SQLite 连接
         （旧的从不关闭）、再起一个 presence 循环，最后撞上 Discord 的
         presence 频率限制，而被限流又会导致断线重连，正反馈。
+
+        **上一次还没启动完时也得挡住**：那时 ``_started`` 还是假的，第二个 on_ready
+        会把第一个正在用的数据库连接关掉，再多起一条调度循环。让它等着，等完就是"已启动"。
         """
         self.client = client
+        async with self._start_lock:
+            await self._start_once()
+
+    async def _start_once(self) -> None:
         if self._started:
             log.info("[app] 网关重连了，沿用已有的状态")
             return
