@@ -976,6 +976,32 @@ def test_log_timestamps_follow_her_timezone_not_the_servers() -> None:
     assert stamp.group(1) != datetime.now(UTC).strftime("%m-%d %H:%M")
 
 
+def test_the_http_client_does_not_log_every_request() -> None:
+    """HTTP 库每发一次请求就打一行 INFO，会把 [job]、[brain] 那几行淹掉。
+
+    盯的是 SDK **现在真在用的**那个库：它从 httpx 换到了 httpx2，
+    只压旧名字的话，这个设置就悄悄失效了。
+    """
+    import inspect
+    import logging
+
+    from newperson.__main__ import setup_logging
+
+    base = next(c for c in inspect.getmro(anthropic.DefaultAsyncHttpxClient) if "httpx" in c.__module__)
+    logger = logging.getLogger(base.__module__.split(".")[0])
+    root = logging.getLogger()
+    saved, level, root_level = list(root.handlers), logger.level, root.level
+    try:
+        logger.setLevel(logging.NOTSET)
+        root.handlers.clear()
+        setup_logging("INFO")
+        assert not logger.isEnabledFor(logging.INFO)
+    finally:
+        root.handlers = saved
+        root.setLevel(root_level)
+        logger.setLevel(level)
+
+
 async def test_the_api_error_timestamp_comes_from_the_clock(
     persona: Persona, tmp_path: Path, memory: Memory
 ) -> None:

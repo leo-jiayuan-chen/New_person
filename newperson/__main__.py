@@ -60,7 +60,9 @@ def setup_logging(level: str, tz: tzinfo | None = None) -> None:
             if handler.formatter is not None:
                 handler.formatter.converter = converter
     logging.getLogger("discord").setLevel(logging.WARNING)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # SDK 新版用的是 httpx2，日志名也跟着换了，两个都压
+    for name in ("httpx", "httpx2"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def load_all(args: argparse.Namespace) -> tuple[Settings, Persona] | None:
