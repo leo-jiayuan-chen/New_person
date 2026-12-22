@@ -398,6 +398,52 @@ def test_restoring_keeps_the_replaced_database_wal_and_all(tmp_path: Path) -> No
     assert not backup.integrity_errors(live), "装回去的库自己就是坏的"
 
 
+def test_a_drill_works_when_the_remote_has_no_trailing_slash(tmp_path: Path) -> None:
+    """RCLONE_REMOTE 结尾少一个斜杠：backup.sh 会自己补上，restore.sh 也得补。
+
+    只有一边补的话最糟：每天都显示备份成功，要恢复那天却拼出
+    `b2:bucketnewperson-xxx.db.gpg` 这种路径，说"下载失败"。
+    """
+    import os
+    import sys
+
+    import pytest
+
+    if shutil.which("gpg") is None:
+        pytest.skip("这台机器上没有 gpg")
+    root = Path(__file__).resolve().parent.parent
+    if (root / "scripts" / "backup.env").exists():
+        pytest.skip("本机有 scripts/backup.env，它会覆盖测试里设的环境变量")
+
+    snapshot = tmp_path / "snapshot.db"
+    make_db(snapshot, rows=3).close()
+    passfile = tmp_path / "pass"
+    passfile.write_text("drill-passphrase\n", encoding="utf-8")
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    subprocess.run(
+        ["gpg", "--batch", "--yes", "--quiet", "--symmetric", "--cipher-algo", "AES256",
+         "--passphrase-file", str(passfile),
+         "--output", str(remote / "newperson-20260101T000000Z.db.gpg"), str(snapshot)],
+        check=True,
+    )
+    bin_dir = tmp_path / "bin"
+    _fake_rclone(bin_dir)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RCLONE_REMOTE": str(remote),
+        "GPG_PASSPHRASE_FILE": str(passfile),
+        "PYTHON_BIN": sys.executable,
+        "DB_PATH": str(tmp_path / "live.db"),
+    }
+    result = subprocess.run(
+        ["bash", str(root / "scripts" / "restore.sh")],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert result.returncode == 0, f"演练失败：{result.stdout}\n{result.stderr}"
+
+
 def test_export_prints_the_conversation_in_order_and_marks_when_she_spoke_first(
     tmp_path: Path, capsys
 ) -> None:

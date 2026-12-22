@@ -51,6 +51,12 @@ die() {
 say() { echo "[$(date -u +%FT%TZ)] $*"; }
 
 [ -n "$RCLONE_REMOTE" ] || die "没配 RCLONE_REMOTE。看 scripts/backup.env.example"
+# 结尾的斜杠跟 backup.sh 一样补上。只有那边补的话，备份每天都成功，
+# 这里却拼成 b2:bucketnewperson-xxx.db.gpg，要用的那天下载不下来。
+case "$RCLONE_REMOTE" in
+    */|*:) ;;
+    *) RCLONE_REMOTE="$RCLONE_REMOTE/" ;;
+esac
 command -v rclone >/dev/null || die "找不到 rclone"
 # shellcheck disable=SC2086
 $PYTHON_BIN -c "import newperson.config" >/dev/null 2>&1 \
