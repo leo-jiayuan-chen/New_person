@@ -417,3 +417,22 @@ async def test_messages_arriving_together_share_one_reply(
     )
     assert len(await memory.unread_messages(CONVERSATION_ID)) == 3
     assert len(await memory.pending_jobs("reply", CONVERSATION_ID)) == 1
+
+
+async def test_recovering_an_older_message_does_not_turn_back_the_clock(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """补回来的旧消息不改"他最后说话是几点"：他刚说过话，她不该以为聊天早就冷了。"""
+    app, _channel, _llm, clock, memory = await build(tmp_path, persona, [])
+    await send(app, "停机前", at=EVENING - timedelta(hours=3), msg_id=400)
+    dm = FakeHistoryChannel(
+        [fake_incoming(401, "停机期间说的", EVENING - timedelta(hours=2), channel_id=999)]
+    )
+    wire_inbound(app, dm)
+    await app._remember_channel_ids([dm])
+    await app._pin_baselines(400)
+    clock.set(EVENING)
+    await app.on_user_message(live_message(dm, 402, "刚说的", EVENING))
+    assert await app.catch_up() == 1
+    conv = await memory.get_conversation(CONVERSATION_ID)
+    assert conv.last_user_message_at == EVENING

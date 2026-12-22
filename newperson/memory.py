@@ -340,9 +340,15 @@ class Memory:
             return 0
 
         await self.db.execute(
-            "UPDATE conversations SET last_user_message_at = ?,"
-            " unanswered_initiations = 0 WHERE id = ?",
-            (msg.created_at.isoformat(), msg.conversation_id),
+            "UPDATE conversations SET unanswered_initiations = 0 WHERE id = ?",
+            (msg.conversation_id,),
+        )
+        # 只往后挪，跟她那一侧一样：补抓补回来的可能比他刚说的那句早好几个小时
+        await self.db.execute(
+            "UPDATE conversations SET last_user_message_at = ? WHERE id = ?"
+            " AND (last_user_message_at IS NULL"
+            "      OR julianday(last_user_message_at) < julianday(?))",
+            (msg.created_at.isoformat(), msg.conversation_id, msg.created_at.isoformat()),
         )
         # 催学之后他第一次开口的时刻。体检拿它算"问了几次、几次他回了"，
         # 只记时间，不看他说了什么——他回的可能根本不是学习的事，那也算回了。
