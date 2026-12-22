@@ -1251,24 +1251,30 @@ class Memory:
         payload: dict[str, Any] | None = None,
         *,
         reset_original: bool = False,
-    ) -> None:
-        """改排期。``reset_original`` 用于**故意**往后推：那之后"过期多久"从新时刻算。"""
+        only_pending: bool = False,
+    ) -> bool:
+        """改排期。``reset_original`` 用于**故意**往后推：那之后"过期多久"从新时刻算。
+
+        ``only_pending`` 时只动还排着的，已经开始执行的不碰，返回改成了没有。
+        """
+        only = " AND status = 'pending'" if only_pending else ""
         if reset_original:
             await self.db.execute(
                 "UPDATE jobs SET original_run_at = ? WHERE id = ?", (run_at.isoformat(), job_id)
             )
         if payload is None:
-            await self.db.execute(
-                "UPDATE jobs SET run_at = ?, status = 'pending', lease_until = NULL WHERE id = ?",
+            cursor = await self.db.execute(
+                "UPDATE jobs SET run_at = ?, status = 'pending', lease_until = NULL WHERE id = ?" + only,
                 (run_at.isoformat(), job_id),
             )
         else:
-            await self.db.execute(
+            cursor = await self.db.execute(
                 "UPDATE jobs SET run_at = ?, payload_json = ?, status = 'pending',"
-                " lease_until = NULL WHERE id = ?",
+                " lease_until = NULL WHERE id = ?" + only,
                 (run_at.isoformat(), json.dumps(payload, ensure_ascii=False), job_id),
             )
         await self.db.commit()
+        return cursor.rowcount == 1
 
     async def save_job_progress(
         self, job_id: int, progress: dict[str, Any], covers_upto_message_id: int | None = None

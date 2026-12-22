@@ -649,7 +649,8 @@ class StudyWatch:
                 if want.run_at > now:
                     await self.scheduler.reschedule(
                         job.id or 0, want.run_at, {**job.payload, "components": fresh,
-                                                   "planned": want.run_at.isoformat()}
+                                                   "planned": want.run_at.isoformat()},
+                        only_pending=True,
                     )
 
         since_raw = await self.memory.kv_get(SINCE_KEY)

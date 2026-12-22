@@ -436,3 +436,29 @@ async def test_recovering_an_older_message_does_not_turn_back_the_clock(
     assert await app.catch_up() == 1
     conv = await memory.get_conversation(CONVERSATION_ID)
     assert conv.last_user_message_at == EVENING
+
+
+async def test_a_reply_that_just_started_is_not_put_back_in_the_queue(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """他又说了一句，正要并进排着的那条回复，而它恰好在这一刻开始执行了。
+
+    原来不看状态就改排期，把正在跑的任务改回"排着"：跑完之后它会再被执行一遍。
+    已经开始的就别碰，给新的这句另排一条。
+    """
+    app, _channel, _llm, clock, memory = await build(tmp_path, persona, [])
+    await send(app, "第一句", at=EVENING, msg_id=500)
+    [job] = await memory.pending_jobs("reply", CONVERSATION_ID)
+    real = memory.pending_jobs
+
+    async def then_it_starts(kind=None, conversation_id=None):
+        found = await real(kind, conversation_id)
+        for j in found:
+            await memory.claim_job(j.id, clock.now(), LEASE_SECONDS)
+        return found
+
+    memory.pending_jobs = then_it_starts
+    await send(app, "第二句", at=EVENING, msg_id=501)
+    memory.pending_jobs = real
+    assert (await memory.get_job(job.id)).status == "running"
+    assert [j.id != job.id for j in await memory.pending_jobs("reply", CONVERSATION_ID)] == [True]

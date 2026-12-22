@@ -180,13 +180,17 @@ async def _now(_args: list[str], ctx: OwnerContext) -> str:
     if not jobs:
         unread = await ctx.memory.unread_messages(ctx.conversation_id)
         return "没有排着的回复" + (f"，但有 {len(unread)} 条未读" if unread else "")
+    moved = 0
     for job in jobs:
         # 带个记号：她睡着的时候回复会被推到醒来，你亲手催的这一下不算。
         # 记的是时刻，只管这一下：之后重试十几个小时的，照样要过睡眠闸
-        await ctx.scheduler.reschedule(
-            job.id or 0, ctx.now, {**job.payload, "owner_now": ctx.now.isoformat()}
+        moved += await ctx.scheduler.reschedule(
+            job.id or 0,
+            ctx.now,
+            {**job.payload, "owner_now": ctx.now.isoformat()},
+            only_pending=True,
         )
-    return f"催了 {len(jobs)} 条，马上发"
+    return f"催了 {moved} 条，马上发" if moved else "不用催，她正在回"
 
 
 async def _retry(_args: list[str], ctx: OwnerContext) -> str:

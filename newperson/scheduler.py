@@ -111,10 +111,22 @@ class Scheduler:
         return job_id
 
     async def reschedule(
-        self, job_id: int, run_at: datetime, payload: dict[str, Any] | None = None
-    ) -> None:
-        await self.memory.reschedule_job(job_id, run_at, payload)
+        self,
+        job_id: int,
+        run_at: datetime,
+        payload: dict[str, Any] | None = None,
+        *,
+        only_pending: bool = False,
+    ) -> bool:
+        """改排期，返回改成了没有。
+
+        **从任务外面改别的任务要带 ``only_pending``。** 查到它排着、再动手改，
+        这中间它可能刚好开始执行了：不看状态就改，正在跑的任务会变回"排着"，
+        跑完再被执行一遍。handler 推后自己的时候不用带。
+        """
+        moved = await self.memory.reschedule_job(job_id, run_at, payload, only_pending=only_pending)
         self._wake.set()
+        return moved
 
     async def defer(self, job_id: int, run_at: datetime) -> None:
         """把任务推到以后，**并且不算一次尝试**。

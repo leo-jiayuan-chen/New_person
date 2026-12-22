@@ -975,13 +975,14 @@ class App:
             fresh = {"mode": features.mode, "is_question": features.is_question}
             if channel_id is not None:
                 fresh["channel_id"] = channel_id
-            if any(payload.get(k) != v for k, v in fresh.items()):
-                payload.update(fresh)
-                await self.scheduler.reschedule(job.id or 0, new_at, payload)
-            else:
-                await self.scheduler.reschedule(job.id or 0, new_at)
-            log.info("[timing] 他还在打字，回复推到 %s", new_at.strftime("%H:%M"))
-            return
+            changed = any(payload.get(k) != v for k, v in fresh.items())
+            payload.update(fresh)
+            if await self.scheduler.reschedule(
+                job.id or 0, new_at, payload if changed else None, only_pending=True
+            ):
+                log.info("[timing] 他还在打字，回复推到 %s", new_at.strftime("%H:%M"))
+                return
+            # 没推成：那条刚好开始执行了。跟平时她正在回的时候一样，给这一句另排一条
 
         # **交给 plan_reply 的是这一次真正用的值，不是 conv 上读出来的旧值。**
         # 原来库里清成了 None，这一次却还拿着上一段热聊开始的时刻：
@@ -1072,7 +1073,7 @@ class App:
                 "hints": self.attention.hints_at(run_at, now, said),
                 **(extra or {}),
             }
-        await self.scheduler.reschedule(reply.id or 0, run_at, payload)
+        await self.scheduler.reschedule(reply.id or 0, run_at, payload, only_pending=True)
         return run_at
 
     # -- 睡前那一句 ---------------------------------------------------------
