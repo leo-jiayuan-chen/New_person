@@ -20,9 +20,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import random
 import re
 import shlex
+import signal
 from pathlib import Path
 from typing import Protocol
 
@@ -191,6 +193,7 @@ class CommandImageGenerator:
                 command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,  # 自成一组，超时才能连它起的子进程一起停
             )
         except OSError as exc:
             log.warning("图片生成命令起不来：%s", exc)
@@ -219,7 +222,11 @@ class CommandImageGenerator:
     @staticmethod
     async def _kill(proc: asyncio.subprocess.Process) -> None:
         try:
-            proc.kill()
+            if os.name == "posix":
+                # 只杀 shell 的话，它起的子进程还握着输出管道，下面的 wait 会一直等到子进程结束
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
         except ProcessLookupError:
             return
         await proc.wait()

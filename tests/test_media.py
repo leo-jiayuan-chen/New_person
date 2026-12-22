@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import random
 from pathlib import Path
 
+import pytest
 import yaml
 
 from newperson.media import (
@@ -342,3 +345,15 @@ async def test_a_slow_command_is_given_up_on(tmp_path: Path, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="newperson.media"):
         assert await generator.generate("一只猫", tmp_path / "gen") is None
     assert "超过" in caplog.text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="进程组是 POSIX 的东西")
+async def test_a_timeout_also_stops_what_the_command_started(tmp_path: Path) -> None:
+    """超时要连命令自己起的子进程一起停，不能只杀外面那层 shell。
+
+    只杀 shell 的话，子进程还握着输出管道，这里要一直等到它自己结束——
+    "超时放弃"成了空话，她的回复就卡在这张图上。
+    """
+    generator = CommandImageGenerator("sleep 6; true {prompt} {out}", timeout=0.2)
+    async with asyncio.timeout(3):
+        assert await generator.generate("x", tmp_path) is None
