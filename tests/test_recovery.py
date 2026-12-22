@@ -15,7 +15,7 @@ import pytest
 
 from newperson.discord_bot import CONVERSATION_ID
 from newperson.memory import Memory
-from newperson.models import ProactivePlan, ReplyPart, ReplyPlan
+from newperson.models import MemoryUpdate, ProactivePlan, ReplyPart, ReplyPlan
 from newperson.persona import Persona
 from newperson.scheduler import LEASE_SECONDS
 from tests.test_integration import (  # noqa: F401 - _close_databases 是自动生效的夹具
@@ -269,3 +269,32 @@ async def test_the_unsent_half_is_dropped_once_a_newer_reply_went_out(
     await drain(app, clock)
     assert channel.texts == ["我想想", "行 那周六"], "旧的后半句又冒出来了"
     assert (await memory.get_job(old.id or 0)).status == "done"
+
+
+async def test_a_failed_write_does_not_cost_her_what_she_just_learned(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """记忆整理：事实没写进去，游标就不能先往前走。
+
+    原来先推游标、再记事实。中间断一下，重试从新游标开始，
+    那一批里他说过的事永远不会再被整理一遍。
+    """
+    update = MemoryUpdate(summary="聊了搬家", owner_facts=["他下个月搬家"], self_facts=[])
+    app, _channel, _llm, clock, memory = await build(tmp_path, persona, [update, update])
+    await send(app, "我下个月搬家", at=EVENING)
+    for job in await memory.pending_jobs("reply", CONVERSATION_ID):
+        await memory.set_job_status(job.id or 0, "done")
+    real_add = memory.add_facts
+    broken = {"left": 1}
+
+    async def add_breaks_once(*args, **kw):
+        if broken["left"]:
+            broken["left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        await real_add(*args, **kw)
+
+    memory.add_facts = add_breaks_once
+    await app.scheduler.schedule("memory_update", EVENING, conversation_id=CONVERSATION_ID)
+    await app.scheduler.run_due_once()
+    await drain(app, clock)
+    assert ("owner", "他下个月搬家") in await memory.all_facts()

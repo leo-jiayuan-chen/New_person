@@ -2531,6 +2531,11 @@ class App:
                 return
             raise RuntimeError("记忆整理失败")
 
+        # **先记事实，再推游标。** 游标一过去，这一批就再也不会被整理了：
+        # 先推的话，记事实那一下断了（进程被杀、库忙），他这一批里说过的事永远丢了。
+        # 反过来最多是重试时再整理一遍，重复的只会让那条事实更清楚。
+        await self.memory.add_facts("owner", update.owner_facts, now)
+        await self.memory.add_facts("self", update.self_facts, now)
         await self.memory.update_conversation(
             CONVERSATION_ID,
             summary=update.summary,
@@ -2555,8 +2560,6 @@ class App:
                     conversation_id=CONVERSATION_ID,
                     reason="被拒的那一批还没整理完",
                 )
-        await self.memory.add_facts("owner", update.owner_facts, now)
-        await self.memory.add_facts("self", update.self_facts, now)
         log.info(
             "[memory] 摘要更新了，新记住 %d 条关于他的",
             len(update.owner_facts),
