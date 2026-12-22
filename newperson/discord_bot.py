@@ -1253,15 +1253,25 @@ class App:
                 reply_plan = ReplyPlan.model_validate(saved)
             except Exception:  # noqa: BLE001 - 存坏了就重新生成，别卡死在这
                 log.warning("[job] 存下来的回复读不出来，重新想一遍")
-                await self.memory.save_job_progress(job.id or 0, {}, covers)
-                # 这批消息在存 progress 之前就标成已读了。不放回去的话
+                # 这批消息已经标成已读了。不放回去的话
                 # 下面取到的未读是空的，整批消息就再也不会有人回。
+                # **先放回未读，再丢掉存下的回复。** 反过来断在中间，就是同一个结果。
                 if covers:
                     restored = await self.memory.restore_unread(CONVERSATION_ID, covers)
                     log.info("[job] 把 %d 条消息放回未读", restored)
+                await self.memory.save_job_progress(job.id or 0, {}, covers)
                 saved = None
             else:
                 planned = job.progress.get("planned_at")
+                if start_index == 0 and planned and covers:
+                    # 上次断在"存下回复"和"标成已读"之间的话，这一批还挂在未读里。
+                    # 补标上，不然这份发完之后又会为同一批再回一遍
+                    behind = [
+                        m.id
+                        for m in await self.memory.unread_messages(CONVERSATION_ID)
+                        if m.id <= covers
+                    ]
+                    await self.memory.mark_read(behind, datetime.fromisoformat(planned))
                 if (
                     start_index == 0
                     and planned
@@ -1271,8 +1281,8 @@ class App:
                     # 想好的话一条都没发出去，而且已经放了很久（Discord 断了几个小时、
                     # 重试到放弃后 !np retry）。照原样发出去就是几小时前的回复，
                     # 几条还会在一两秒内连着冒出来。把那批话放回未读，按人的节奏重新排。
-                    await self.memory.save_job_progress(job.id or 0, {}, covers)
                     await self.memory.restore_unread(CONVERSATION_ID, covers)
+                    await self.memory.save_job_progress(job.id or 0, {}, covers)
                     if not pushed:
                         log.info("[job] 想好的回复放太久了，重新排一次")
                         await self._schedule_reply(now, channel_id=job.payload.get("channel_id"))
@@ -1287,16 +1297,20 @@ class App:
                 # 下标一错位，她就引用几个小时前的一句去回。
                 unread = await self.memory.batch_messages(CONVERSATION_ID, covers)
                 raw = job.progress.get("goodnight")
-                if (
+                # 剩下的是那晚睡前的话（多半就是"困了 先睡了"），那晚已经过去了。
+                # 醒来第一句是"我先睡了"最像程序。
+                night_over = bool(
                     raw
-                    and start_index > 0
                     and now.astimezone(UTC) >= datetime.fromisoformat(raw).astimezone(UTC)
                     and not self._fresh_half(job, now)
-                ):
-                    # 剩下的是那晚睡前的话（多半就是"困了 先睡了"），那晚已经过去了。
-                    # 醒来第一句是"我先睡了"最像程序。前面说出口的算数，剩下的不补发，
+                )
+                # 或者进程被杀、租约还没过期那几分钟里，他又说了话、另一条任务已经回完了：
+                # 旧的半句接在换了话题的对话后面，话就说乱了。
+                overtaken = await self.memory.answered_since(CONVERSATION_ID, covers)
+                if start_index > 0 and (night_over or overtaken):
+                    # 前面说出口的算数，剩下的不补发，
                     # 收尾照走：记下今晚说过了、台账和答应的事照记
-                    log.info("[job] 睡前那条回复剩下的半句过时了，不补发")
+                    log.info("[job] 上次那条回复剩下的半句过时了，不补发")
                     # 并进这条的承诺可能就在被裁掉的那一截里：不算说过，它到点自己说
                     job.payload.pop("riding_follow_up", None)
                     reply_plan = reply_plan.model_copy(
@@ -1335,8 +1349,6 @@ class App:
                 return
             raise RuntimeError("模型这次没给出回复")
 
-        # 生成成功了才算她真的处理过这批消息
-        await self.memory.mark_read([m.id for m in unread], now)
         start_index = 0
         progress: dict[str, Any] = {
             "plan": reply_plan.model_dump(mode="json"),
@@ -1345,7 +1357,12 @@ class App:
         }
         if goodnight is not None:
             progress["goodnight"] = goodnight.isoformat()
+        # **先存下想好的回复，再标成已读。** 这是两次写库：先标已读的话，断在中间
+        # （进程被杀、库忙）就是"已读、又没有存下的回复"，重试时未读是空的，
+        # 任务当场算做完，他那批话永远没人回。这个顺序断在中间，重来时补标一下就行。
         await self.memory.save_job_progress(job.id or 0, progress, covers)
+        # 生成成功了才算她真的处理过这批消息
+        await self.memory.mark_read([m.id for m in unread], now)
         # 内存里的 job 也换成新的：重想的那几条路上它还拿着旧 plan 的 planned_at，
         # 发出第一条后会被写回库里，新回复就被当成"很久以前的"
         job.progress = progress
@@ -1469,8 +1486,11 @@ class App:
             return await self.memory.has_newer_user_message(CONVERSATION_ID, covers)
 
         await self._on_phone()
+        noted, on_sent = self._note_each(now, batch)
+        saved_upto = start_index
 
         async def on_progress(index: int) -> None:
+            nonlocal saved_upto
             progress: dict[str, Any] = {
                 "plan": plan.model_dump(mode="json"),
                 "sent_parts": index + 1,
@@ -1480,6 +1500,7 @@ class App:
             if goodnight is not None:
                 progress["goodnight"] = goodnight.isoformat()
             await self.memory.save_job_progress(job.id or 0, progress, covers)
+            saved_upto = index + 1
 
         try:
             result = await self.deliverer.deliver_reply(
@@ -1490,6 +1511,7 @@ class App:
                 interrupted=interrupted,
                 reply_to=reply_to,
                 on_progress=on_progress,
+                on_sent=on_sent,
                 start_index=start_index,
                 # 重试过几次还是那张图的问题，就不带图接着说，别让整条回复一直卡着
                 drop_photo_on_error=job.attempts >= 3,
@@ -1497,15 +1519,20 @@ class App:
         except DeliveryBlocked as blocked:
             log.error("[delivery] 发不出去：%s", blocked.hint)
             await self.memory.update_conversation(CONVERSATION_ID, deliverable=False)
-            await self._record_sent(blocked.result, now, batch)
+            await self._record_sent(blocked.result, now, batch, noted)
             return
         except (Exception, asyncio.CancelledError) as exc:
             # 网络断在中间、或者停机取消落在两条之间时，前几条其实已经到对方手机上了。
             # 不记下来的话她自己的历史里就少一截，重试续发会重复或者前后矛盾。
-            await self._record_partial(exc, now, batch)
+            await self._record_partial(exc, now, batch, noted)
+            partial = getattr(exc, "delivery_result", None)
+            if partial is not None and partial.next_index > saved_upto:
+                # 断的正是"记下发到哪了"那一次写库（库忙）。不补上的话，
+                # 重试会把已经到他手机上的那条再发一遍
+                await asyncio.shield(on_progress(partial.next_index - 1))
             raise
 
-        await self._record_sent(result, now, batch)
+        await self._record_sent(result, now, batch, noted)
         if (
             start_index == 0
             and result.photo_failed is not None
@@ -1518,8 +1545,8 @@ class App:
             # 放回未读重想一次——那张图已经进了冷却，会换一张或者改用文字回。
             # 只管图库里的图：生成的图不进冷却，重想还是同一张，会绕圈
             log.info("[delivery] 这次只有一张图、图又发不出去，重想一次")
-            await self.memory.save_job_progress(job.id or 0, {}, covers)
             await self.memory.restore_unread(CONVERSATION_ID, covers)
+            await self.memory.save_job_progress(job.id or 0, {}, covers)
             await self._schedule_reply(self.clock.now(), channel_id=channel_id)
             return
         # 续发时前面几条是上一次发出去的：改错字那几秒里停机，重启续发时
@@ -1568,8 +1595,31 @@ class App:
             log.debug("[delivery] 取不到消息 %s：%r", message_id, exc)
             return None
 
+    def _note_each(
+        self, now: datetime, reply_batch: datetime | None = None
+    ) -> tuple[list[str], Callable[[str, int | None], Awaitable[None]]]:
+        """每句话一到他手机上就进库。返回 (已经记下的那几句, 交给投递层的 on_sent)。
+
+        原来等整条发完才记。发到一半进程被杀的话，进度里写着"发到第二条了"，
+        她的历史里却没有第一条：续发只记自己发的那几条，补抓又以为她说过的库里都有。
+        从此他看得见那句话，她不知道自己说过。
+        """
+        noted: list[str] = []
+
+        async def on_sent(text: str, message_id: int | None) -> None:
+            await self.memory.add_bot_message(
+                CONVERSATION_ID, text, now, discord_message_id=message_id, reply_batch=reply_batch
+            )
+            noted.append(text)
+
+        return noted, on_sent
+
     async def _record_partial(
-        self, exc: BaseException, now: datetime, reply_batch: datetime | None = None
+        self,
+        exc: BaseException,
+        now: datetime,
+        reply_batch: datetime | None = None,
+        noted: list[str] | None = None,
     ) -> None:
         """投递半途出事时，把已经发出去的那几条记下来。
 
@@ -1577,24 +1627,34 @@ class App:
         不然第二次取消会把这一步也打断，已经到他手机上的话就不在她的库里。
         """
         if partial := getattr(exc, "delivery_result", None):
-            await asyncio.shield(self._record_sent(partial, now, reply_batch))
+            await asyncio.shield(self._record_sent(partial, now, reply_batch, noted))
 
     async def _record_sent(
-        self, result, now: datetime, reply_batch: datetime | None = None
+        self,
+        result,
+        now: datetime,
+        reply_batch: datetime | None = None,
+        noted: list[str] | None = None,
     ) -> None:
-        """把她真发出去的每一条记下来。
+        """把她真发出去的每一条记下来。``noted`` 是发的时候已经记过的那几句（见 _note_each）。
 
         ``reply_batch`` 是她在回的那一批未读的 ``read_at``；主动开口传 None。
         体检靠它分"回复"和"主动开口"——**不能靠时间去猜**。
         """
         for i, text in enumerate(result.sent_texts):
+            message_id = (
+                result.sent_message_ids[i] if i < len(result.sent_message_ids) else None
+            )
+            if noted is not None and i < len(noted):
+                if text != noted[i] and message_id is not None:
+                    # 记的时候还是打错的那版，过几秒她自己改回来了
+                    await self.memory.edit_message(message_id, text, now)
+                continue
             await self.memory.add_bot_message(
                 CONVERSATION_ID,
                 text,
                 now,
-                discord_message_id=result.sent_message_ids[i]
-                if i < len(result.sent_message_ids)
-                else None,
+                discord_message_id=message_id,
                 reply_batch=reply_batch,
             )
         if result.photo_sent and result.photo_sent.photo_id:
@@ -2051,6 +2111,27 @@ class App:
         raw_spoke = job.progress.get("spoke_at") if start_index else None
         spoke_at = datetime.fromisoformat(raw_spoke) if raw_spoke else now
 
+        noted, note_one = self._note_each(spoke_at)
+
+        async def on_progress(index: int) -> None:
+            """每发一条就记住发到哪了。进程被杀时下面的 remember 跑不到：什么都没记的话，
+            租约一过任务从头来，同一件事换着措辞再说一遍。"""
+            job.progress = {
+                **job.progress,
+                "plan": plan.model_dump(mode="json"),
+                "sent_parts": index + 1,
+                "photo": photo.model_dump(mode="json") if photo else None,
+                "ledger_id": ledger_id,
+                "spoke_at": spoke_at.isoformat(),
+            }
+            await self.memory.save_job_progress(job.id or 0, job.progress)
+
+        async def on_sent(text: str, message_id: int | None) -> None:
+            await note_one(text, message_id)
+            counted, asked = await self._count_proactive(job, plan, now, kind, ledger_id, spoke=True)
+            job.progress = {**job.progress, "counted": counted, "asked": asked}
+            await self.memory.save_job_progress(job.id or 0, job.progress)
+
         async def remember(exc: BaseException) -> None:
             """发到一半断了：说出口的记进库，再记住发到哪了，重试从断点接着发。
 
@@ -2061,7 +2142,7 @@ class App:
             partial = _spoken_part(exc)
             if partial is None:
                 return
-            await self._record_sent(partial, spoke_at)
+            await self._record_sent(partial, spoke_at, noted=noted)
             # **说出口就记账，不等整条发完。** 续发可能永远走不到（普通主动只重试几分钟、
             # 到时候她睡了、停机太久被作废）：那半句已经到他手机上了，不记的话
             # 回访第二天又问同一件事，他没回她当天也会再开一个话头
@@ -2086,13 +2167,15 @@ class App:
                 await self.resolve_channel(),
                 plan,
                 photo,
+                on_progress=on_progress,
+                on_sent=on_sent,
                 start_index=start_index,
                 drop_photo_on_error=job.attempts >= 3,
             )
         except DeliveryBlocked as blocked:
             log.error("[delivery] 发不出去：%s", blocked.hint)
             await self.memory.update_conversation(CONVERSATION_ID, deliverable=False)
-            await self._record_sent(blocked.result, spoke_at)
+            await self._record_sent(blocked.result, spoke_at, noted=noted)
             return
         except asyncio.CancelledError as exc:
             await asyncio.shield(remember(exc))
@@ -2101,7 +2184,7 @@ class App:
             await remember(exc)
             raise
 
-        await self._record_sent(result, spoke_at)
+        await self._record_sent(result, spoke_at, noted=noted)
         spoke = bool(result.sent_texts) or start_index > 0
         if spoke or result.photo_sent:
             # 前面几条是上一次说出口的；还没记过账（旧版本存的进度）就按说过话算
@@ -2243,26 +2326,34 @@ class App:
         last_his = [m for m in recent if m.author_kind == "user"]
         batch = await self.memory.batch_of(last_his[-1].id) if last_his else None
         await self._on_phone()
+        noted, note_one = self._note_each(now, batch)
+
+        async def on_sent(text: str, message_id: int | None) -> None:
+            await note_one(text, message_id)
+            # 说出口就记"今晚说过了"：发到一半进程被杀，重启后不会再道一次晚安
+            await self._mark_signed_off(bedtime)
+
         try:
             # 回到他最后说话的地方。不带参数是主动消息的去处，配了公开频道的话
             # 私聊聊到一半的"我睡了"会当着别人的面说出去
             result = await self.deliverer.deliver_proactive(
-                await self.resolve_channel(await self._last_inbound_id()), plan, None
+                await self.resolve_channel(await self._last_inbound_id()), plan, None,
+                on_sent=on_sent,
             )
         except DeliveryBlocked as blocked:
             log.error("[delivery] 发不出去：%s", blocked.hint)
             await self.memory.update_conversation(CONVERSATION_ID, deliverable=False)
-            await self._record_sent(blocked.result, now, batch)
+            await self._record_sent(blocked.result, now, batch, noted)
             return
         except asyncio.CancelledError as exc:
-            await self._record_partial(exc, now, batch)
+            await self._record_partial(exc, now, batch, noted)
             raise
         except Exception as exc:
             result = _spoken_part(exc)  # 同主动消息：说出口的算数，不从头再道一次晚安
             if result is None:
                 raise
             log.warning("[delivery] 睡前那句发到一半断了，说出口的算数：%r", exc)
-        await self._record_sent(result, now, batch)
+        await self._record_sent(result, now, batch, noted)
         if result.sent_texts:
             await self._mark_signed_off(bedtime)
             await self.memory.add_diary_note(day, plan.inner_note or "睡前跟他说了一声", now)
@@ -2350,12 +2441,15 @@ class App:
         plan.photo_request = None
 
         await self._on_phone()
+        noted, on_sent = self._note_each(now)
         try:
-            result = await self.deliverer.deliver_proactive(await self.resolve_channel(), plan, None)
+            result = await self.deliverer.deliver_proactive(
+                await self.resolve_channel(), plan, None, on_sent=on_sent
+            )
         except DeliveryBlocked as blocked:
             log.error("[delivery] 发不出去：%s", blocked.hint)
             await self.memory.update_conversation(CONVERSATION_ID, deliverable=False)
-            await self._record_sent(blocked.result, now)
+            await self._record_sent(blocked.result, now, noted=noted)
             if blocked.result.sent_texts:
                 await study.sent(prepared, now)
             else:
@@ -2364,7 +2458,7 @@ class App:
         except asyncio.CancelledError as exc:
             partial = _spoken_part(exc)
             if partial is not None:
-                await asyncio.shield(self._record_sent(partial, now))
+                await asyncio.shield(self._record_sent(partial, now, noted=noted))
                 await asyncio.shield(study.sent(prepared, now))
             else:
                 await asyncio.shield(study.release(prepared))
@@ -2377,7 +2471,7 @@ class App:
             # 说出口的算数，剩下的不补：同一句问两遍比少半句糟得多
             log.warning("[delivery] 催学那句发到一半断了，说出口的算数：%s", type(exc).__name__)
             result = partial
-        await self._record_sent(result, now)
+        await self._record_sent(result, now, noted=noted)
         if result.sent_texts:
             await study.sent(prepared, now)
             await self.memory.add_diary_note(day, plan.inner_note or "问了他一句学习的事", now)

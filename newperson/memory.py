@@ -583,6 +583,15 @@ class Memory:
         )
         return row is not None
 
+    async def answered_since(self, conversation_id: str, after_id: int) -> bool:
+        """``after_id`` 之后他又说过话，而且那些话她已经处理过了。"""
+        row = await self._fetch_one(
+            "SELECT 1 AS x FROM messages WHERE conversation_id = ? AND author_kind = 'user'"
+            " AND id > ? AND deleted = 0 AND read_at IS NOT NULL LIMIT 1",
+            (conversation_id, after_id),
+        )
+        return row is not None
+
     async def newest_discord_message_id(self, conversation_id: str) -> int | None:
         """库里最新那条消息的 Discord 编号，用来补抓停机期间漏掉的。
 

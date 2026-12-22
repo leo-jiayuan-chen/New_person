@@ -260,6 +260,7 @@ class Deliverer:
         react_to: Reactable | None = None,
         interrupted: Callable[[], Awaitable[bool]] | None = None,
         on_progress: Callable[[int], Awaitable[None]] | None = None,
+        on_sent: Callable[[str, int | None], Awaitable[None]] | None = None,
         reply_to: Any = None,
         start_index: int = 0,
         drop_photo_on_error: bool = False,
@@ -270,6 +271,8 @@ class Deliverer:
 
         ``on_progress(index)`` 在每条真的发出去之后调用，上层用它把进度写进数据库；
         ``start_index`` 是重启后续发的起点，配合前者才能做到不重发。
+        ``on_sent(文字, 消息编号)`` 紧跟在它后面，只有带字的气泡才叫：上层当场把这句
+        记进她的历史。等整条发完才记的话，进程中途被杀，说出口的那几句就谁也不知道了。
         ``reply_to`` 只用在第一条气泡上——真人引用的是"他哪句话"，不是自己说的每一句。
         """
         result = DeliveryResult(next_index=start_index)
@@ -336,6 +339,8 @@ class Deliverer:
                 # 他看到两条，第一条的错字永远没改。改不回来就留着，这本来就允许。
                 if on_progress is not None:
                     await on_progress(index)
+                if shown and on_sent is not None:
+                    await on_sent(shown, message_id if isinstance(message_id, int) else None)
 
                 if typo and self.rng.random() >= self.typo_left_probability:
                     # 发出去了才看见打错了，过几秒改回来。有时候懒得改，就那么放着——
@@ -381,6 +386,7 @@ class Deliverer:
         *,
         reply_to: Any = None,
         on_progress: Callable[[int], Awaitable[None]] | None = None,
+        on_sent: Callable[[str, int | None], Awaitable[None]] | None = None,
         start_index: int = 0,
         drop_photo_on_error: bool = False,
     ) -> DeliveryResult:
@@ -393,6 +399,7 @@ class Deliverer:
             react_to=react_to,
             interrupted=interrupted,
             on_progress=on_progress,
+            on_sent=on_sent,
             reply_to=reply_to,
             start_index=start_index,
             drop_photo_on_error=drop_photo_on_error,
@@ -406,6 +413,7 @@ class Deliverer:
         *,
         interrupted: Callable[[], Awaitable[bool]] | None = None,
         on_progress: Callable[[int], Awaitable[None]] | None = None,
+        on_sent: Callable[[str, int | None], Awaitable[None]] | None = None,
         start_index: int = 0,
         drop_photo_on_error: bool = False,
     ) -> DeliveryResult:
@@ -419,6 +427,7 @@ class Deliverer:
             photo,
             interrupted=interrupted,
             on_progress=on_progress,
+            on_sent=on_sent,
             start_index=start_index,
             drop_photo_on_error=drop_photo_on_error,
         )

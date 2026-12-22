@@ -1,0 +1,271 @@
+"""进程被直接杀掉（断电、OOM、kill -9）、写库写到一半失败之后，她还接得上。
+
+跟 test_integration 里那些"网络断了""停机取消"的不一样：那两种进程还活着，
+收尾的代码跑得到；这里模拟的是**收尾一行都没跑**，下次启动只剩库里的东西。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from newperson.discord_bot import CONVERSATION_ID
+from newperson.memory import Memory
+from newperson.models import ProactivePlan, ReplyPart, ReplyPlan
+from newperson.persona import Persona
+from newperson.scheduler import LEASE_SECONDS
+from tests.test_integration import (  # noqa: F401 - _close_databases 是自动生效的夹具
+    EVENING,
+    FakeChannel,
+    FakeHistoryChannel,
+    _close_databases,
+    build,
+    drain,
+    fake_incoming,
+    send,
+    wire_inbound,
+)
+
+
+class PowerCut(BaseException):
+    """进程当场没了。不是 Exception，也不是取消：哪条 except 都不该接得住它。"""
+
+
+def cut_power_after(channel: FakeChannel, bubbles: int):
+    """发出 ``bubbles`` 条之后断电。返回真的 send，"重启"的时候装回去。"""
+    real_send = channel.send
+
+    async def send_then_die(content=None, **kw):
+        if len(channel.texts) >= bubbles:
+            raise PowerCut
+        return await real_send(content, **kw)
+
+    channel.send = send_then_die
+    return real_send
+
+
+async def her_words(memory: Memory) -> list[str]:
+    rows = await memory.db.execute(
+        "SELECT content FROM messages WHERE author_kind = 'bot' ORDER BY id"
+    )
+    return [r[0] for r in await rows.fetchall()]
+
+
+async def test_a_killed_process_does_not_lose_the_half_she_already_said(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """回复发到一半进程被杀：续发之后，她自己的历史里两句都在。
+
+    进度是每条都落库的，她说的话却要等整条发完才落库。被杀的那次只留下进度，
+    续发又只记它自己发的那几条——前半句他看得见，她自己不知道说过。
+    """
+    app, channel, llm, clock, memory = await build(
+        tmp_path, persona, [ReplyPlan(parts=[ReplyPart(text="第一句"), ReplyPart(text="第二句")])]
+    )
+    await send(app, "在吗", at=EVENING)
+    real_send = cut_power_after(channel, 1)
+    job = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    clock.set(job.run_at + timedelta(seconds=1))
+    with pytest.raises(PowerCut):
+        await app.scheduler.run_due_once()
+
+    channel.send = real_send
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["第一句", "第二句"]
+    assert len(llm.calls) == 1
+    assert await her_words(memory) == ["第一句", "第二句"]
+
+
+async def test_a_killed_process_does_not_start_her_own_message_over(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """她主动说到一半进程被杀：重启后接着发后半句，不重新想一遍、从头再说。
+
+    主动消息只在"发送抛了异常"时才记进度。进程没了就什么都没留下，
+    租约一过任务从头来：同一件事他会收到两遍，措辞还不一样。
+    """
+    app, channel, llm, clock, memory = await build(
+        tmp_path, persona,
+        [ProactivePlan(send=True, parts=[ReplyPart(text="我查了"), ReplyPart(text="那家周末不开")]),
+         ProactivePlan(send=True, parts=[ReplyPart(text="诶那家店"), ReplyPart(text="周末关门")])],
+    )
+    real_send = cut_power_after(channel, 1)
+    at = EVENING + timedelta(hours=1)
+    job_id = await app.scheduler.schedule(
+        "follow_up", at, conversation_id=CONVERSATION_ID,
+        payload={"kind": "follow_up", "note": "告诉他那家店周末开不开", "due": at.isoformat()},
+    )
+    clock.set(at + timedelta(seconds=1))
+    with pytest.raises(PowerCut):
+        await app.scheduler.run_due_once()
+
+    channel.send = real_send
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["我查了", "那家周末不开"]
+    assert len(llm.calls) == 1
+    assert await her_words(memory) == ["我查了", "那家周末不开"]
+    assert (await memory.get_job(job_id)).status == "done"
+    assert (await memory.get_conversation(CONVERSATION_ID)).unanswered_initiations == 1
+
+
+@pytest.mark.parametrize("failure", [PowerCut(), sqlite3.OperationalError("database is locked")])
+async def test_a_message_is_never_read_without_a_reply_on_record(
+    tmp_path: Path, persona: Persona, failure: BaseException
+) -> None:
+    """标成已读和存下想好的回复是两次写库。断在中间，他那句话不能就此消失。
+
+    原来先标已读：断在这里的话，重试时未读是空的、又没有存下来的回复，
+    任务当场算做完，他那句永远没人回。
+    """
+    app, channel, _llm, clock, memory = await build(
+        tmp_path, persona, [ReplyPlan(parts=[ReplyPart(text="在")])] * 2
+    )
+    await send(app, "在吗", at=EVENING)
+    real_save = memory.save_job_progress
+    broken = {"left": 1}
+
+    async def save_breaks_once(*args, **kw):
+        if broken["left"]:
+            broken["left"] -= 1
+            raise failure
+        await real_save(*args, **kw)
+
+    memory.save_job_progress = save_breaks_once
+    job = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    clock.set(job.run_at + timedelta(seconds=1))
+    with contextlib.suppress(PowerCut):
+        await app.scheduler.run_due_once()
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["在"], "他那句话没人回了"
+    assert await memory.unread_messages(CONVERSATION_ID) == []
+
+
+async def test_a_busy_database_right_after_a_bubble_does_not_send_it_twice(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """第一条刚发出去，记进度那一下库正忙：重试从第二条接着发，不把第一条再发一遍。"""
+    app, channel, _llm, clock, memory = await build(
+        tmp_path, persona, [ReplyPlan(parts=[ReplyPart(text="第一句"), ReplyPart(text="第二句")])]
+    )
+    await send(app, "在吗", at=EVENING)
+    real_save = memory.save_job_progress
+    calls = {"n": 0}
+
+    async def second_save_is_locked(*args, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:  # 第一次是存下想好的回复，第二次是"第一条发出去了"
+            raise sqlite3.OperationalError("database is locked")
+        await real_save(*args, **kw)
+
+    memory.save_job_progress = second_save_is_locked
+    await drain(app, clock)
+    assert channel.texts == ["第一句", "第二句"]
+    assert await her_words(memory) == ["第一句", "第二句"]
+
+
+async def test_a_reply_on_record_marks_its_batch_read_even_if_the_first_try_could_not(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """回复存下了、标已读那一下断了：接着发存下的那份，那批话跟着标成已读，不会回两遍。"""
+    app, channel, llm, clock, memory = await build(
+        tmp_path, persona, [ReplyPlan(parts=[ReplyPart(text="在")])] * 2
+    )
+    await send(app, "在吗", at=EVENING)
+    real_mark = memory.mark_read
+    broken = {"left": 1}
+
+    async def mark_breaks_once(*args, **kw):
+        if broken["left"]:
+            broken["left"] -= 1
+            raise PowerCut
+        await real_mark(*args, **kw)
+
+    memory.mark_read = mark_breaks_once
+    job = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    clock.set(job.run_at + timedelta(seconds=1))
+    with pytest.raises(PowerCut):
+        await app.scheduler.run_due_once()
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["在"]
+    assert len(llm.calls) == 1
+    assert await memory.unread_messages(CONVERSATION_ID) == []
+
+
+async def test_a_stale_plan_is_not_forgotten_before_its_messages_are_unread_again(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """想好的回复放太久、要重新想：先把他的话放回未读，再丢掉旧的那份。
+
+    反过来的话，断在中间就是"已读、又没有存下的回复"——跟上面同一个坑。
+    """
+    app, channel, _llm, clock, memory = await build(
+        tmp_path, persona, [ReplyPlan(parts=[ReplyPart(text="重新想的")])]
+    )
+    await send(app, "在吗", at=EVENING)
+    job = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    unread = await memory.unread_messages(CONVERSATION_ID)
+    await memory.mark_read([m.id for m in unread], EVENING)
+    plan = ReplyPlan(parts=[ReplyPart(text="几小时前想的")])
+    await memory.save_job_progress(
+        job.id or 0,
+        {"plan": plan.model_dump(mode="json"), "sent_parts": 0, "planned_at": EVENING.isoformat()},
+        unread[-1].id,
+    )
+    real_restore = memory.restore_unread
+    broken = {"left": 1}
+
+    async def restore_breaks_once(*args, **kw):
+        if broken["left"]:
+            broken["left"] -= 1
+            raise PowerCut
+        return await real_restore(*args, **kw)
+
+    memory.restore_unread = restore_breaks_once
+    clock.set(EVENING + timedelta(hours=1))
+    with pytest.raises(PowerCut):
+        await app.scheduler.run_due_once()
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["重新想的"]
+
+
+async def test_the_unsent_half_is_dropped_once_a_newer_reply_went_out(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """发到一半被杀，重启后租约还没过期他就说了新的话、她也回完了：旧的后半句不再冒出来。
+
+    那几分钟里旧任务还挂在 running，他的新消息排成了另一个任务，先回了。
+    等租约过期，旧任务接着发它那半句——接在一段已经换了话题的对话后面。
+    """
+    app, channel, _llm, clock, memory = await build(
+        tmp_path, persona,
+        [ReplyPlan(parts=[ReplyPart(text="我想想"), ReplyPart(text="周五吧")]),
+         ReplyPlan(parts=[ReplyPart(text="行 那周六")])],
+    )
+    await send(app, "哪天有空", at=EVENING, msg_id=1)
+    real_send = cut_power_after(channel, 1)
+    old = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    clock.set(old.run_at + timedelta(seconds=1))
+    with pytest.raises(PowerCut):
+        await app.scheduler.run_due_once()
+
+    channel.send = real_send
+    clock.advance(30)
+    await send(app, "周五不行 周六呢", at=clock.now(), msg_id=2)
+    new = (await memory.pending_jobs("reply", CONVERSATION_ID))[0]
+    await memory.reschedule_job(new.id or 0, clock.now())
+    await app.scheduler.run_due_once()
+    assert channel.texts == ["我想想", "行 那周六"]
+
+    clock.advance(LEASE_SECONDS + 1)
+    await drain(app, clock)
+    assert channel.texts == ["我想想", "行 那周六"], "旧的后半句又冒出来了"
+    assert (await memory.get_job(old.id or 0)).status == "done"
