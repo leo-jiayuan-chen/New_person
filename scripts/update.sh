@@ -52,16 +52,26 @@ else
     git --no-pager log --oneline "$before..$after" | sed 's/^/    /'
 fi
 
+# 装不上、没过检查时把盘上的代码也退回去。正在跑的进程是旧的没错，可她下一次崩溃、
+# 或者机器重启一次，起来的就是盘上这份坏的。本地改过同一个文件时 --keep 会拒绝，那就不动。
+give_up() {
+    local back="${deployed:-$before}"
+    if [ "$back" != "$after" ] && git reset -q --keep "$back"; then
+        "$PYTHON_BIN" -m pip install -q -e . || true
+        echo "✗ $1，**没有重启**，代码也退回 $back 了。她还在用旧代码跑着，先修好再说。" >&2
+    else
+        echo "✗ $1，**没有重启**。她还在用旧代码跑着，但盘上是没过关的 $after，先修好再说。" >&2
+    fi
+    exit 1
+}
+
 say "装依赖"
-"$PYTHON_BIN" -m pip install -q -e .
+"$PYTHON_BIN" -m pip install -q -e . || give_up "依赖没装上"
 
 # 先确认新代码能跑起来，再去动正在服务的那个进程。
 # 装坏了的话重启只会让她停在崩溃循环里，而那比晚几分钟更新糟得多。
 say "检查配置和人设"
-"$PYTHON_BIN" -m newperson check || {
-    echo "✗ check 没过，**没有重启**。她还在用旧代码跑着，先修好再说。" >&2
-    exit 1
-}
+"$PYTHON_BIN" -m newperson check || give_up "check 没过"
 
 say "重启"
 since="$(date '+%Y-%m-%d %H:%M:%S')"
