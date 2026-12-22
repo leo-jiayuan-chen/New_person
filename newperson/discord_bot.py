@@ -40,7 +40,7 @@ from .brain import Brain, MemoryUpdateRequest, ProactiveRequest, ReplyRequest, b
 from .calendar import AcademicCalendar
 from .clock import Clock, RealClock, later
 from .config import Settings
-from .delivery import Deliverer, DeliveryBlocked
+from .delivery import Deliverer, DeliveryBlocked, split_long
 from .life import HOLIDAY, LEDGER_CHECK, LifeEngine
 from .media import CommandImageGenerator, MediaService, NullImageGenerator, PhotoLibrary
 from .memory import Memory
@@ -847,8 +847,11 @@ class App:
                     study=self.study,
                 ),
             )
-            sent = await message.channel.send(reply)
-            await self._remember_command_reply(getattr(sent, "id", None))
+            # 聊得多的那天 `!np plan`、`!np ledger` 会超过 Discord 的 2000 字：
+            # 整条发会被拒，而异常只进日志——敲了命令什么回音都没有
+            for chunk in split_long(reply):
+                sent = await message.channel.send(chunk)
+                await self._remember_command_reply(getattr(sent, "id", None))
             return
 
         now = self.clock.now()

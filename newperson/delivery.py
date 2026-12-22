@@ -152,7 +152,7 @@ def _attach_partial(exc: BaseException, result: DeliveryResult) -> None:
         log.debug("异常 %s 挂不上投递进度", type(exc).__name__)
 
 
-def _split_long(text: str, limit: int = DISCORD_MAX_LEN) -> list[str]:
+def split_long(text: str, limit: int = DISCORD_MAX_LEN) -> list[str]:
     """超长气泡按句号/换行拆成多条。
 
     Discord 硬性限制 2000 字。宁可在句子边界上拆，也不要拦腰截断：
@@ -224,7 +224,7 @@ class Deliverer:
                 # 占位符没挑到图，这条只剩空壳，丢掉
                 continue
 
-            chunks = _split_long(text) or [""]
+            chunks = split_long(text) or [""]
             for i, chunk in enumerate(chunks):
                 prepared.append(
                     (

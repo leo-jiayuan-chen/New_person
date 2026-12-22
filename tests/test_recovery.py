@@ -11,12 +11,13 @@ import contextlib
 import sqlite3
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from newperson.discord_bot import CONVERSATION_ID, NewPersonClient
 from newperson.memory import Memory
-from newperson.models import MemoryUpdate, ProactivePlan, ReplyPart, ReplyPlan
+from newperson.models import DayPlan, MemoryUpdate, PlanEvent, ProactivePlan, ReplyPart, ReplyPlan
 from newperson.persona import Persona
 from newperson.scheduler import LEASE_SECONDS
 from tests.test_integration import (  # noqa: F401 - _close_databases 是自动生效的夹具
@@ -363,3 +364,37 @@ async def test_the_very_first_restart_recovers_what_he_said_meanwhile(
     assert await app.catch_up() == 1
     unread = [m.content for m in await memory.unread_messages(CONVERSATION_ID)]
     assert "停机期间说的" in unread
+
+
+async def test_a_long_command_answer_is_split_instead_of_rejected(
+    tmp_path: Path, persona: Persona
+) -> None:
+    """聊得多的那天 `!np plan` 会超过 Discord 的 2000 字：分几条发，不是一条都发不出来。"""
+    app, _channel, _llm, clock, memory = await build(tmp_path, persona, [])
+    day = app.rhythm.local_date(EVENING)
+    await memory.save_day_plan(
+        day,
+        DayPlan(
+            date=str(day), mood="还行",
+            events=[PlanEvent(start="19:00", end="22:00", title="图书馆", detail="赶 due", shareable=False)],
+        ),
+    )
+    for i in range(60):
+        await memory.add_diary_note(day, f"第 {i} 件：" + "他今天说了很多事情" * 5, EVENING)
+
+    sent: list[str] = []
+
+    async def strict_send(content: str):
+        if len(content) > 2000:
+            raise RuntimeError("400 Bad Request: Must be 2000 or fewer in length.")
+        sent.append(content)
+        return SimpleNamespace(id=7000 + len(sent))
+
+    message = fake_incoming(200, "!np plan", EVENING)
+    message.channel = SimpleNamespace(id=999, send=strict_send)
+    app._should_handle = lambda _m: True
+    await app.on_user_message(message)
+    assert len(sent) > 1
+    assert "第 0 件" in sent[0] and "第 59 件" in sent[-1]
+    # 每一段都是程序说的，补抓时一段都不能当成她说的话
+    assert await app._command_reply_ids() >= {7000 + i for i in range(1, len(sent) + 1)}
